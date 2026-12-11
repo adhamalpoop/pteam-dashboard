@@ -117,7 +117,7 @@ main{padding:14px 12px 90px; max-width:640px; margin:0 auto}
 
 /* ---------- bottom nav ---------- */
 nav.tabbar{position:fixed; bottom:0; inset-inline:0; z-index:30; background:#fff; border-top:1px solid var(--line);
-  display:flex; padding:6px 4px calc(6px + env(safe-area-inset-bottom)); box-shadow:0 -2px 14px rgba(18,34,74,.07)}
+  display:flex; padding:8px 4px calc(12px + env(safe-area-inset-bottom)); box-shadow:0 -2px 14px rgba(18,34,74,.07)}
 nav.tabbar button{flex:1; border:0; background:none; padding:6px 2px; color:#8b98b3; font-size:11px; font-weight:700;
   display:flex; flex-direction:column; align-items:center; gap:3px}
 nav.tabbar button.on{color:var(--navy)}
@@ -385,7 +385,7 @@ function renderSummary(){
   html += '<div class="sec-title">الفواتير — <span class="num">' + S.year + '</span></div>';
   html += '<div class="grid">';
   html += '<div class="card kpi accent"><div class="lbl">إجمالي الفواتير</div><div class="val">' + fmtNum(inv.total) + '</div>'
-        + '<div class="sub"><span class="num">' + fmtNum(inv.count) + '</span> فاتورة · ر.س</div></div>';
+        + '<div class="sub"><span class="num">' + fmtNum(inv.count) + '</span> فاتورة · بالريال</div></div>';
   html += '<div class="card kpi"><div class="lbl">نسبة التحصيل</div><div class="val">' + collect + '%</div>'
         + '<div class="sub">مدفوع <span class="num">' + fmtNum(inv.paid) + '</span></div></div>';
   html += '<div class="card kpi"><div class="lbl">غير مدفوع</div><div class="val" style="color:#c0392b">' + fmtNum(inv.unpaid) + '</div>'
@@ -402,7 +402,7 @@ function renderSummary(){
       var h = Math.max(2, Math.round(96 * m.total / maxM));
       return '<div class="b"><i style="height:' + h + '%" title="' + fmtFull(m.total) + '"></i><em>' + (i + 1) + '</em></div>';
     }).join('') + '</div>';
-  html += '<div class="bar-foot"><span>' + mn[0] + '</span><span>' + mn[11] + '</span></div></div>';
+  html += '<div class="bar-foot"><span>' + mn[11] + '</span><span>' + mn[0] + '</span></div></div>';
 
   html += '<div class="sec-title">الطلبات وعروض الأسعار</div><div class="grid">';
   html += '<div class="card kpi"><div class="lbl">عروض الأسعار</div><div class="val">' + fmtNum(ord.quotes) + '</div>'
@@ -471,18 +471,15 @@ function renderOrders(){
   var make = d.manufacturing || {}, ship = d.shipping || {}, del = d.delivery || {};
   var segMake = [
     { label: 'تم التصنيع', value: make['تم التصنيع'] || 0, color: '#22397a' },
-    { label: 'في التصنيع الخارجي', value: make['في التصنيع الخارجي'] || 0, color: '#c9a227' },
-    { label: 'غير محدد', value: make['غير محدد'] || 0, color: '#d7dde9' }
+    { label: 'في التصنيع الخارجي', value: make['في التصنيع الخارجي'] || 0, color: '#c9a227' }
   ];
   var segShip = [
     { label: 'تم الشحن', value: ship['تم الشحن'] || 0, color: '#22397a' },
-    { label: 'جاري تسليمه للشحن', value: ship['جاري تسليمه للشحن'] || 0, color: '#c9a227' },
-    { label: 'غير محدد', value: ship['غير محدد'] || 0, color: '#d7dde9' }
+    { label: 'جاري تسليمه للشحن', value: ship['جاري تسليمه للشحن'] || 0, color: '#c9a227' }
   ];
   var segDel = [
     { label: 'تم التسليم', value: del['تم التسليم'] || 0, color: '#22397a' },
-    { label: 'جاهز للتسليم', value: del['جاهز للتسليم'] || 0, color: '#c9a227' },
-    { label: 'غير محدد', value: del['غير محدد'] || 0, color: '#d7dde9' }
+    { label: 'جاهز للتسليم', value: del['جاهز للتسليم'] || 0, color: '#c9a227' }
   ];
   var totMake = segMake.reduce(function(a, s){ return a + s.value; }, 0);
 
@@ -493,8 +490,8 @@ function renderOrders(){
         + '<div class="sub"><span class="num">' + fmtNum(c.clients) + '</span> عميل</div></div>';
   html += '<div class="card kpi"><div class="lbl">الطلبات المشحونة</div><div class="val" style="color:#12855a">' + fmtNum(c.shipped) + '</div>'
         + '<div class="sub">تم التسليم <span class="num">' + fmtNum(c.delivered) + '</span></div></div>';
-  html += '<div class="card kpi"><div class="lbl">جاري تسليمه للشحن</div><div class="val" style="color:#b45309">' + fmtNum(c.pending) + '</div>'
-        + '<div class="sub">غير محدد</div></div>';
+  html += '<div class="card kpi"><div class="lbl">جاهز للتسليم</div><div class="val" style="color:#b45309">' + fmtNum(del['جاهز للتسليم'] || 0) + '</div>'
+        + '<div class="sub">جاري الشحن ' + fmtNum(c.pending) + '</div></div>';
   html += '<div class="card kpi"><div class="lbl">متأخرة جدًا</div><div class="val" style="color:#c0392b">' + fmtNum(c.veryLate) + '</div>'
         + '<div class="sub">تجاوزت تاريخ التسليم</div></div>';
   html += '</div>';
@@ -502,13 +499,16 @@ function renderOrders(){
   html += '<div class="sec-title">مراحل الطلب</div>';
   html += '<div class="grid" style="grid-template-columns:1fr">';
   html += '<div class="card"><div style="font-size:12.5px;color:var(--muted);margin-bottom:8px">التصنيع</div><div class="donut-wrap">'
-        + donut(segMake, fmtNum(segMake[0].value), 'تم التصنيع') + legend(segMake, totMake) + '</div></div>';
+        + donut(segMake, fmtNum(segMake[0].value), 'تم التصنيع') + legend(segMake, totMake) + '</div>'
+        + '<div class="note" style="margin-top:8px">بدون حالة تصنيع مسجّلة: <span class="num">' + fmtNum(make['غير محدد'] || 0) + '</span> طلب</div></div>';
   var totShip = segShip.reduce(function(a, s){ return a + s.value; }, 0);
   html += '<div class="card"><div style="font-size:12.5px;color:var(--muted);margin-bottom:8px">الشحن</div><div class="donut-wrap">'
-        + donut(segShip, fmtNum(segShip[0].value), 'تم الشحن') + legend(segShip, totShip) + '</div></div>';
+        + donut(segShip, fmtNum(segShip[0].value), 'تم الشحن') + legend(segShip, totShip) + '</div>'
+        + '<div class="note" style="margin-top:8px">بدون حالة شحن مسجّلة: <span class="num">' + fmtNum(ship['غير محدد'] || 0) + '</span> طلب</div></div>';
   var totDel = segDel.reduce(function(a, s){ return a + s.value; }, 0);
   html += '<div class="card"><div style="font-size:12.5px;color:var(--muted);margin-bottom:8px">التسليم</div><div class="donut-wrap">'
-        + donut(segDel, fmtNum(segDel[0].value), 'تم التسليم') + legend(segDel, totDel) + '</div></div>';
+        + donut(segDel, fmtNum(segDel[0].value), 'تم التسليم') + legend(segDel, totDel) + '</div>'
+        + '<div class="note" style="margin-top:8px">بدون حالة تسليم مسجّلة: <span class="num">' + fmtNum(del['غير محدد'] || 0) + '</span> طلب</div></div>';
   html += '</div>';
 
   var reps = {};
