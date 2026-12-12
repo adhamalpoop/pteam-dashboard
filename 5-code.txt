@@ -1,0 +1,794 @@
+/**
+ * Pteam mobile dashboard - Apps Script backend
+ * Reads the Master sheet (Pteam API imports + Daftra invoices) and serves compact JSON.
+ * Deploy: Deploy > Manage deployments > Edit > New version. Execute as: Me, Access: Anyone.
+ */
+var MASTER_ID = '1vWNUJR-TGWZNN8Xo8dtzmUnSY3sa76v1srI21PQsGLY';
+var APP_CODE = '__APP_CODE__';
+
+function doGet(e) {
+  var p = (e && e.parameter) || {};
+  var cb = p.callback || '';
+  var out;
+  try {
+    if (String(p.key || '').trim().toUpperCase() !== APP_CODE) {
+      out = { ok: false, error: 'auth' };
+    } else {
+      var action = p.action || 'summary';
+      var year = Number(p.year || new Date().getFullYear());
+      if (action === 'ping') {
+        out = { ok: true, data: { pong: true, time: new Date().toISOString() } };
+      } else if (action === 'summary') {
+        out = { ok: true, data: buildSummary(year) };
+      } else if (action === 'orders') {
+        out = { ok: true, data: buildOrders(year) };
+      } else if (action === 'report') {
+        out = { ok: true, data: buildReport(p) };
+      } else {
+        out = { ok: false, error: 'unknown_action' };
+      }
+    }
+  } catch (err) {
+    out = { ok: false, error: String(err && err.message ? err.message : err) };
+  }
+  var body = JSON.stringify(out);
+  if (cb) {
+    return ContentService.createTextOutput(cb + '(' + body + ')')
+      .setMimeType(ContentService.MimeType.JAVASCRIPT);
+  }
+  return ContentService.createTextOutput(body).setMimeType(ContentService.MimeType.JSON);
+}
+
+function readSheet(name) {
+  var ss = SpreadsheetApp.openById(MASTER_ID);
+  var sh = ss.getSheetByName(name);
+  if (!sh) throw new Error('missing sheet: ' + name);
+  return sh.getDataRange().getValues();
+}
+
+function headerIndex(header) {
+  var idx = {};
+  for (var i = 0; i < header.length; i++) {
+    var h = String(header[i] === null ? '' : header[i]).trim();
+    if (h) idx[h] = i;
+  }
+  return idx;
+}
+
+function num(v) {
+  if (v === null || v === undefined || v === '') return 0;
+  if (typeof v === 'number') return isNaN(v) ? 0 : v;
+  var n = Number(String(v).replace(/[,\s]/g, ''));
+  return isNaN(n) ? 0 : n;
+}
+
+function txt(v) {
+  if (v === null || v === undefined) return '';
+  return String(v).trim();
+}
+
+function pad2(n) { return (n < 10 ? '0' : '') + n; }
+
+function dayKey(v) {
+  if (!v) return '';
+  if (Object.prototype.toString.call(v) === '[object Date]') {
+    return Utilities.formatDate(v, 'Asia/Riyadh', 'yyyy-MM-dd');
+  }
+  var s = String(v).trim();
+  var m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if (m) return m[3] + '-' + pad2(Number(m[1])) + '-' + pad2(Number(m[2]));
+  m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return m[1] + '-' + pad2(Number(m[2])) + '-' + pad2(Number(m[3]));
+  return '';
+}
+
+function yearOf(v) {
+  var k = dayKey(v);
+  return k ? Number(k.slice(0, 4)) : null;
+}
+
+function monthOf(v) {
+  var k = dayKey(v);
+  return k ? Number(k.slice(5, 7)) : null;
+}
+
+function cacheGet(key) {
+  try {
+    var hit = CacheService.getScriptCache().get(key);
+    if (hit) return JSON.parse(hit);
+  } catch (err) {}
+  return null;
+}
+
+function cachePut(key, value) {
+  try {
+    var s = JSON.stringify(value);
+    if (s.length < 95000) CacheService.getScriptCache().put(key, s, 600);
+  } catch (err) {}
+}
+
+/* ---------- raw tables ---------- */
+
+function loadInvoices() {
+  var vals = readSheet('Data Import');
+  var h = headerIndex(vals[0]);
+  var rows = [];
+  for (var i = 1; i < vals.length; i++) {
+    var r = vals[i];
+    if (!r || !r[h['Invoice ID']]) continue;
+    var dk = dayKey(r[h['Creation Date']]);
+    rows.push({
+      id: txt(r[h['Invoice ID']]),
+      no: txt(r[h['Invoice No']]),
+      client: txt(r[h['Client Name']]),
+      total: num(r[h['Total']]),
+      paid: num(r[h['Paid']]),
+      unpaid: num(r[h['Unpaid']]),
+      status: txt(r[h['Payment Status']]),
+      day: dk,
+      year: dk ? Number(dk.slice(0, 4)) : null,
+      month: dk ? Number(dk.slice(5, 7)) : null,
+      staff: txt(r[h['Sales Person Name']]),
+      subtotal: num(r[h['Subtotal']])
+    });
+  }
+  return rows;
+}
+
+function loadPteam() {
+  var vals = readSheet('Pteam');
+  var h = headerIndex(vals[0]);
+  var rows = [];
+  for (var i = 1; i < vals.length; i++) {
+    var r = vals[i];
+    var id = txt(r[h['id']]);
+    if (!id) continue;
+    var dk = dayKey(r[h['تاريخ الانشاء']]);
+    rows.push({
+      id: id,
+      quote: txt(r[h['رقم عرض السعر']]),
+      day: dk,
+      year: dk ? Number(dk.slice(0, 4)) : null,
+      month: dk ? Number(dk.slice(5, 7)) : null,
+      due: dayKey(r[h['تاريخ التسليم المتوقع']]),
+      status: txt(r[h['حالة الطلب']]),
+      type: txt(r[h['نوع الطلب']]),
+      business: txt(r[h['العميل.اسم المنشأة']]),
+      client: txt(r[h['العميل.الإسم']]),
+      rep: txt(r[h['المندوب.إسم الموظف']]),
+      qty: num(r[h['المنتجات.الكمية']]),
+      value: num(r[h['المنتجات.الإجمالي']])
+    });
+  }
+  return rows;
+}
+
+function loadTracking() {
+  var vals = readSheet('طلبات');
+  var h = headerIndex(vals[0]);
+  var map = {};
+  for (var i = 1; i < vals.length; i++) {
+    var r = vals[i];
+    var id = txt(r[h['ID']]);
+    if (!id) continue;
+    map[id] = {
+      status: txt(r[h['حالة الطلب']]),
+      ready: txt(r[h['الجاهزية - التسليم']]),
+      ship: txt(r[h['الشحن']]),
+      make: txt(r[h['التصنيع الخارجي']]),
+      print: txt(r[h['الطباعة']]),
+      rep: txt(r[h['المندوب']]),
+      created: dayKey(r[h['تاريخ الإنشاء']]),
+      delivery: dayKey(r[h['تاريخ التسليم']])
+    };
+  }
+  return map;
+}
+
+function loadUncollected() {
+  var vals = readSheet('المبالغ الغير محصلة');
+  var h = headerIndex(vals[0]);
+  var out = { total: 0, updated: '', cats: {}, staff: {}, rows: [] };
+  var latest = '';
+  for (var i = 1; i < vals.length; i++) {
+    var r = vals[i];
+    if (!r) continue;
+    var amt = num(r[h['اجمالى المبلغ']]);
+    var staff = txt(r[h['اسم الموظف']]);
+    var cat = txt(r[h['البيان']]);
+    if (!staff && !amt) continue;
+    out.total += amt;
+    if (cat) out.cats[cat] = (out.cats[cat] || 0) + amt;
+    if (staff) out.staff[staff] = (out.staff[staff] || 0) + amt;
+    var u = dayKey(r[h['اخر تاريخ تحديث']]);
+    if (u && u > latest) latest = u;
+    out.rows.push({ staff: staff, cat: cat, client: txt(r[h['اسم العميل']]), amount: amt });
+  }
+  out.updated = latest;
+  return out;
+}
+
+function loadObligations(sheetName, amountCol, typeCol, typeValue) {
+  var vals = readSheet(sheetName);
+  var h = headerIndex(vals[0]);
+  var items = [];
+  var total = 0, paid = 0;
+  for (var i = 1; i < vals.length; i++) {
+    var r = vals[i];
+    if (!r) continue;
+    var name = txt(r[0]);
+    if (!name) continue;
+    var t = txt(r[h[typeCol]]);
+    var amt = num(r[h[amountCol]]);
+    if (!amt) continue;
+    if (t === 'مسدد') { paid += amt; continue; }
+    if (typeValue && t !== typeValue) continue;
+    items.push({ name: name, amount: amt });
+    total += amt;
+  }
+  items.sort(function (a, b) { return b.amount - a.amount; });
+  return { total: total, paid: paid, items: items };
+}
+
+function loadBankTax() {
+  var vals = readSheet('رصيد البنك والضريبة');
+  var h = headerIndex(vals[0]);
+  var out = { bank: 0, tax: 0, updated: '' };
+  for (var i = 1; i < vals.length; i++) {
+    var r = vals[i];
+    if (!r) continue;
+    var b = num(r[h['رصيد البنك']]);
+    var t = num(r[h['مبلغ الضريبة']]);
+    var u = dayKey(r[h['تاريخ اخر تحديث']]);
+    if (b) out.bank = b;
+    if (t) out.tax = t;
+    if (u && u > out.updated) out.updated = u;
+  }
+  return out;
+}
+
+var TARGET_SHEETS = ['اونلاين- الهدف الشهري', 'عمولات- الهدف الشهري', 'خارجيين- الهدف الشهري'];
+var MONTH_NAMES = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+
+function monthIndex(v) {
+  var s = txt(v);
+  if (!s) return -1;
+  var i = MONTH_NAMES.indexOf(s);
+  if (i >= 0) return i;
+  var ar = ['يناير','فبراير','مارس','أبريل','ابريل','مايو','يونيو','يوليو','أغسطس','اغسطس','سبتمبر','أكتوبر','اكتوبر','نوفمبر','ديسمبر'];
+  var arIdx = [0,1,2,3,3,4,5,6,7,7,8,9,9,10,11];
+  i = ar.indexOf(s);
+  if (i >= 0) return arIdx[i];
+  if (/^\d+$/.test(s)) { var n = Number(s); if (n >= 1 && n <= 12) return n - 1; }
+  return -1;
+}
+
+function loadTargets(year) {
+  var out = { byStaff: {}, byMonth: {}, monthsRecorded: {}, debug: { rows: 0, used: 0, months: 0, headers: [] } };
+  for (var s = 0; s < TARGET_SHEETS.length; s++) {
+    var vals = readSheet(TARGET_SHEETS[s]);
+    var h = headerIndex(vals[0]);
+    if (s === 0) out.debug.headers = Object.keys(h);
+    for (var i = 1; i < vals.length; i++) {
+      var r = vals[i];
+      if (!r) continue;
+      var name = txt(r[h['اسم الموظف']]);
+      if (!name) continue;
+      out.debug.rows++;
+      var yv = txt(r[h['Year']]);
+      if (yv && String(num(yv)) !== String(year)) continue;
+      var mi = monthIndex(r[h['الشهر']]);
+      if (mi < 0) continue;
+      var m = mi + 1;
+      var v = num(r[h['الهدف المالي']]);
+      if (!out.byStaff[name]) out.byStaff[name] = { months: {}, annual: 0, sources: [] };
+      out.byStaff[name].months[m] = (out.byStaff[name].months[m] || 0) + v;
+      out.byStaff[name].annual += v;
+      out.byStaff[name].sources.push(TARGET_SHEETS[s].split('-')[0]);
+      out.byMonth[m] = (out.byMonth[m] || 0) + v;
+      if (!out.monthsRecorded[name]) out.monthsRecorded[name] = {};
+      out.monthsRecorded[name][m] = true;
+      out.debug.used++;
+    }
+  }
+  out.debug.months = Object.keys(out.byMonth).length;
+  return out;
+}
+
+/* ---------- existing screens ---------- */
+
+function topN(map, n) {
+  var arr = [];
+  for (var k in map) arr.push(map[k]);
+  arr.sort(function (a, b) { return b.total - a.total; });
+  return arr.slice(0, n);
+}
+
+function buildSummary(year) {
+  var cacheKey = 'sum_v4_' + year;
+  var cached = cacheGet(cacheKey);
+  if (cached) return cached;
+
+  var inv = loadInvoices();
+  var pt = loadPteam();
+
+  var s = {
+    year: year,
+    generatedAt: new Date().toISOString(),
+    invoices: { count: 0, total: 0, subtotal: 0, paid: 0, unpaid: 0, tax: 0, byStatus: {}, monthly: [], clients: [], staff: [] },
+    orders: { count: 0, value: 0, clients: 0, quotes: 0, withoutInvoice: { count: 0, value: 0 }, byType: {}, byStatus: {} }
+  };
+
+  var byStatus = { 'Paid': 0, 'Partly paid': 0, 'Unpaid': 0, 'Return': 0 };
+  var monthly = [];
+  for (var m = 1; m <= 12; m++) monthly.push({ m: m, total: 0, count: 0, paid: 0 });
+  var clients = {};
+  var staff = {};
+
+  for (var i = 0; i < inv.length; i++) {
+    var x = inv[i];
+    if (x.year !== year) continue;
+    s.invoices.count++;
+    s.invoices.subtotal += x.subtotal;
+    if (x.status === 'Return') {
+      byStatus['Return']++;
+      continue;
+    }
+    s.invoices.total += x.total;
+    s.invoices.paid += x.paid;
+    s.invoices.unpaid += x.unpaid;
+    s.invoices.tax += (x.total - x.subtotal);
+    if (byStatus[x.status] === undefined) byStatus[x.status] = 0;
+    byStatus[x.status]++;
+    if (x.month >= 1 && x.month <= 12) {
+      monthly[x.month - 1].total += x.total;
+      monthly[x.month - 1].paid += x.paid;
+      monthly[x.month - 1].count++;
+    }
+    var ck = x.client || '-';
+    if (!clients[ck]) clients[ck] = { name: ck, total: 0, count: 0, unpaid: 0 };
+    clients[ck].total += x.total;
+    clients[ck].count++;
+    clients[ck].unpaid += x.unpaid;
+    var sk = x.staff || '-';
+    if (!staff[sk]) staff[sk] = { name: sk, total: 0, count: 0, unpaid: 0 };
+    staff[sk].total += x.total;
+    staff[sk].count++;
+    staff[sk].unpaid += x.unpaid;
+  }
+  s.invoices.byStatus = byStatus;
+  s.invoices.monthly = monthly;
+  s.invoices.clients = topN(clients, 8);
+  s.invoices.staff = topN(staff, 8);
+
+  var seenOrder = {}, seenQuote = {}, pteClients = {}, byType = {}, byStatusOrder = {};
+  var noInvoice = { count: 0, value: 0 }, noInvoiceSeen = {};
+  for (var j = 0; j < pt.length; j++) {
+    var o = pt[j];
+    if (o.year !== year) continue;
+    s.orders.value += o.value;
+    if (!seenOrder[o.id]) {
+      seenOrder[o.id] = true;
+      s.orders.count++;
+      if (o.business) pteClients[o.business] = true;
+      var t = o.type || '-';
+      byType[t] = (byType[t] || 0) + 1;
+      var st = o.status || '-';
+      byStatusOrder[st] = (byStatusOrder[st] || 0) + 1;
+    }
+    if (o.quote && !seenQuote[o.quote]) seenQuote[o.quote] = true;
+    if (o.type === 'طلب بدون فاتورة' && !noInvoiceSeen[o.id]) {
+      noInvoiceSeen[o.id] = true;
+      noInvoice.count++;
+      noInvoice.value += o.value;
+    }
+  }
+  var qn = 0; for (var q in seenQuote) qn++;
+  var cn = 0; for (var c in pteClients) cn++;
+  s.orders.quotes = qn;
+  s.orders.clients = cn;
+  s.orders.byType = byType;
+  s.orders.byStatus = byStatusOrder;
+  s.orders.withoutInvoice = noInvoice;
+
+  cachePut(cacheKey, s);
+  return s;
+}
+
+function buildOrders(year) {
+  var pt = loadPteam();
+  var tr = loadTracking();
+  var today = dayKey(new Date());
+  var order = {};
+  for (var i = 0; i < pt.length; i++) {
+    var o = pt[i];
+    if (o.year !== year) continue;
+    if (!order[o.id]) {
+      order[o.id] = {
+        id: o.id, quote: o.quote, type: o.type, business: o.business, client: o.client,
+        rep: o.rep, date: o.day, due: o.due, status: o.status, value: 0,
+        ready: '', ship: '', make: '', print: '', delivery: ''
+      };
+    }
+    order[o.id].value += o.value;
+  }
+  var cards = { clients: 0, orders: 0, shipped: 0, pending: 0, veryLate: 0, delivered: 0 };
+  var make = {}, ship = {}, deliver = {}, clients = {}, list = [];
+  for (var id in order) {
+    var r = order[id];
+    var t = tr[id] || {};
+    r.ready = t.ready || '';
+    r.ship = t.ship || '';
+    r.make = t.make || '';
+    r.print = t.print || '';
+    r.delivery = t.delivery || '';
+    r.rep = r.rep || t.rep || '';
+    cards.orders++;
+    if (r.business) clients[r.business] = true;
+    if (r.ship === 'تم الشحن' || r.ready === 'تم التسليم') cards.shipped++;
+    if (r.ship === 'جاري تسليمه للشحن') cards.pending++;
+    if (r.ready === 'تم التسليم') cards.delivered++;
+    if (r.delivery && r.delivery < today && r.ready !== 'تم التسليم' && r.status !== 'ملغي') cards.veryLate++;
+    make[r.make || 'غير محدد'] = (make[r.make || 'غير محدد'] || 0) + 1;
+    ship[r.ship || 'غير محدد'] = (ship[r.ship || 'غير محدد'] || 0) + 1;
+    deliver[r.ready || 'غير محدد'] = (deliver[r.ready || 'غير محدد'] || 0) + 1;
+    list.push(r);
+  }
+  cards.clients = Object.keys(clients).length;
+  list.sort(function (a, b) { return a.date < b.date ? 1 : a.date > b.date ? -1 : 0; });
+
+  return { year: year, generatedAt: new Date().toISOString(), cards: cards, manufacturing: make,
+           shipping: ship, delivery: deliver, list: list };
+}
+
+/* ---------- report engine ---------- */
+
+function s2d(s) {
+  var p = String(s).split('-');
+  return new Date(Date.UTC(Number(p[0]), Number(p[1]) - 1, Number(p[2])));
+}
+function d2s(d) { return d.toISOString().slice(0, 10); }
+function addDays(s, n) { var d = s2d(s); d.setUTCDate(d.getUTCDate() + n); return d2s(d); }
+function daysIn(a, b) { return Math.round((s2d(b) - s2d(a)) / 86400000) + 1; }
+function mStart(s) { return s.slice(0, 7) + '-01'; }
+function mEnd(s) {
+  var y = Number(s.slice(0, 4)), m = Number(s.slice(5, 7));
+  return d2s(new Date(Date.UTC(y, m, 0)));
+}
+function mKey(s) { return s.slice(0, 7); }
+function monthLabel(k) {
+  var mn = ['يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر'];
+  return mn[Number(k.slice(5, 7)) - 1] + ' ' + k.slice(0, 4);
+}
+function shortDate(s) { return s.slice(8, 10) + '/' + s.slice(5, 7); }
+
+function periodOf(p) {
+  var type = p.type || 'monthly';
+  var anchor = p.date || p.to || d2s(new Date());
+  var from, to, prevFrom, prevTo, prevLabel;
+  if (type === 'daily') {
+    from = to = anchor;
+    prevFrom = prevTo = addDays(anchor, -1);
+    prevLabel = 'اليوم السابق';
+  } else if (type === 'weekly') {
+    to = anchor; from = addDays(to, -6);
+    prevTo = addDays(from, -1); prevFrom = addDays(prevTo, -6);
+    prevLabel = 'الأسبوع السابق';
+  } else if (type === 'monthly') {
+    from = mStart(anchor); to = mEnd(anchor);
+    prevFrom = mStart(shiftYear(from, -1)); prevTo = mEnd(prevFrom);
+    prevLabel = 'نفس الشهر من العام الماضي';
+  } else if (type === 'quarterly') {
+    var q = Math.floor((Number(anchor.slice(5, 7)) - 1) / 3);
+    from = anchor.slice(0, 4) + '-' + pad2(q * 3 + 1) + '-01';
+    to = mEnd(anchor.slice(0, 4) + '-' + pad2(q * 3 + 3) + '-01');
+    prevFrom = shiftYear(from, -1); prevTo = shiftYear(to, -1);
+    prevLabel = 'نفس الربع من العام الماضي';
+  } else if (type === 'yearly') {
+    from = anchor.slice(0, 4) + '-01-01'; to = anchor.slice(0, 4) + '-12-31';
+    prevFrom = shiftYear(from, -1); prevTo = shiftYear(to, -1);
+    prevLabel = 'العام الماضي';
+  } else {
+    from = p.from || mStart(anchor); to = p.to || anchor;
+    if (from > to) { var t = from; from = to; to = t; }
+    var n = daysIn(from, to);
+    prevTo = addDays(from, -1); prevFrom = addDays(prevTo, -(n - 1));
+    prevLabel = 'الفترة السابقة (' + n + ' يوم)';
+  }
+  return { type: type, from: from, to: to, prevFrom: prevFrom, prevTo: prevTo, prevLabel: prevLabel, days: daysIn(from, to) };
+}
+
+function shiftYear(s, n) {
+  var y = Number(s.slice(0, 4)) + n;
+  return y + s.slice(4);
+}
+
+function aggInvoices(inv, from, to) {
+  var o = { count: 0, value: 0, sub: 0, paid: 0, unpaid: 0, returns: { count: 0, value: 0 },
+            status: {}, clients: {}, staff: {}, days: {} };
+  for (var i = 0; i < inv.length; i++) {
+    var x = inv[i];
+    if (!x.day || x.day < from || x.day > to) continue;
+    if (x.status === 'Return') { o.returns.count++; o.returns.value += x.total; continue; }
+    o.count++; o.value += x.total; o.sub += x.subtotal; o.paid += x.paid; o.unpaid += x.unpaid;
+    var st = x.status || 'غير محدد';
+    if (!o.status[st]) o.status[st] = { count: 0, value: 0 };
+    o.status[st].count++; o.status[st].value += x.total;
+    var ck = x.client || 'غير محدد';
+    if (!o.clients[ck]) o.clients[ck] = { name: ck, count: 0, value: 0 };
+    o.clients[ck].count++; o.clients[ck].value += x.total;
+    var sk = x.staff || 'غير محدد';
+    if (!o.staff[sk]) o.staff[sk] = { name: sk, count: 0, value: 0, paid: 0, unpaid: 0 };
+    o.staff[sk].count++; o.staff[sk].value += x.total; o.staff[sk].paid += x.paid; o.staff[sk].unpaid += x.unpaid;
+    var dk = x.day;
+    if (!o.days[dk]) o.days[dk] = { count: 0, value: 0 };
+    o.days[dk].count++; o.days[dk].value += x.total;
+  }
+  return o;
+}
+
+function topList(map, n) {
+  var arr = [];
+  for (var k in map) arr.push(map[k]);
+  arr.sort(function (a, b) { return b.value - a.value; });
+  return arr.slice(0, n);
+}
+
+function share(v, total) { return total ? Math.round(1000 * v / total) / 10 : 0; }
+
+function buildReport(p) {
+  var per = periodOf(p);
+  var cacheKey = 'rep_v2_' + per.type + '_' + per.from + '_' + per.to;
+  var cached = cacheGet(cacheKey);
+  if (cached) return cached;
+
+  var inv = loadInvoices();
+  var pt = loadPteam();
+  var tr = loadTracking();
+  var today = d2s(new Date());
+  var cur = aggInvoices(inv, per.from, per.to);
+  var prev = aggInvoices(inv, per.prevFrom, per.prevTo);
+
+  /* first invoice per client, over the whole sheet */
+  var firstSeen = {};
+  for (var i = 0; i < inv.length; i++) {
+    var x = inv[i];
+    if (!x.day || x.status === 'Return') continue;
+    if (!firstSeen[x.client] || x.day < firstSeen[x.client]) firstSeen[x.client] = x.day;
+  }
+  var newC = { count: 0, value: 0 }, oldC = { count: 0, value: 0 };
+  var pNew = { count: 0, value: 0 }, pOld = { count: 0, value: 0 };
+  var clientFirst = {};
+  for (var c in cur.clients) {
+    var f = firstSeen[c] || '';
+    var isNew = f >= per.from && f <= per.to;
+    var tgt = isNew ? newC : oldC;
+    tgt.count++; tgt.value += cur.clients[c].value;
+    clientFirst[c] = isNew ? 'new' : 'old';
+  }
+  for (var c2 in prev.clients) {
+    var f2 = firstSeen[c2] || '';
+    var isNew2 = f2 >= per.prevFrom && f2 <= per.prevTo;
+    var tgt2 = isNew2 ? pNew : pOld;
+    tgt2.count++; tgt2.value += prev.clients[c2].value;
+  }
+
+  /* series */
+  var series = { mode: per.days <= 62 ? 'day' : 'month', points: [] };
+  if (series.mode === 'day') {
+    for (var d = per.from; d <= per.to; d = addDays(d, 1)) {
+      var cell = cur.days[d] || { count: 0, value: 0 };
+      series.points.push({ k: d, label: shortDate(d), count: cell.count, value: Math.round(cell.value * 100) / 100 });
+    }
+  } else {
+    var mk = {};
+    for (var d2 in cur.days) { var k = mKey(d2); mk[k] = mk[k] || { count: 0, value: 0 }; mk[k].count += cur.days[d2].count; mk[k].value += cur.days[d2].value; }
+    for (var m = mStart(per.from); m <= per.to; m = addDays(mEnd(m), 1)) {
+      var kk = mKey(m);
+      var cell2 = mk[kk] || { count: 0, value: 0 };
+      series.points.push({ k: kk, label: monthLabel(kk), count: cell2.count, value: Math.round(cell2.value * 100) / 100 });
+    }
+  }
+
+  /* staff and clients */
+  var staff = topList(cur.staff, 12).map(function (s) {
+    return { name: s.name, count: s.count, value: Math.round(s.value * 100) / 100,
+             avg: s.count ? Math.round(s.value / s.count * 100) / 100 : 0,
+             paid: Math.round(s.paid * 100) / 100, unpaid: Math.round(s.unpaid * 100) / 100,
+             share: share(s.value, cur.value) };
+  });
+  var clients = topList(cur.clients, 8).map(function (s) {
+    return { name: s.name, count: s.count, value: Math.round(s.value * 100) / 100, share: share(s.value, cur.value),
+             type: clientFirst[s.name] === 'new' ? 'new' : 'old' };
+  });
+  var top1 = clients.length ? clients[0].share : 0;
+  var top3 = 0;
+  for (var z = 0; z < Math.min(3, clients.length); z++) top3 += clients[z].share;
+  top3 = Math.round(top3 * 10) / 10;
+
+  /* changes vs previous period */
+  function changes(curMap, prevMap, limit) {
+    var keys = {}, out = [];
+    for (var a in curMap) keys[a] = 1;
+    for (var b in prevMap) keys[b] = 1;
+    for (var key in keys) {
+      var cv = curMap[key] ? curMap[key].value : 0;
+      var pv = prevMap[key] ? prevMap[key].value : 0;
+      out.push({ name: key, cur: Math.round(cv * 100) / 100, prev: Math.round(pv * 100) / 100, delta: Math.round((cv - pv) * 100) / 100 });
+    }
+    out.sort(function (x1, x2) { return x2.delta - x1.delta; });
+    var ups = out.slice(0, limit).filter(function (r) { return r.delta > 0; });
+    var downs = out.slice(-limit).reverse().filter(function (r) { return r.delta < 0; });
+    return { ups: ups, downs: downs };
+  }
+  var clientChanges = changes(cur.clients, prev.clients, 3);
+  var staffChanges = changes(cur.staff, prev.staff, 3);
+
+  /* pteam */
+  var pOrders = {}, pList = [];
+  for (var j = 0; j < pt.length; j++) {
+    var o = pt[j];
+    if (!o.day || o.day < per.from || o.day > per.to) continue;
+    if (!pOrders[o.id]) {
+      pOrders[o.id] = { id: o.id, quote: o.quote, business: o.business || o.client, rep: o.rep,
+                        type: o.type, status: o.status, day: o.day, due: o.due, value: 0 };
+    }
+    pOrders[o.id].value += o.value;
+  }
+  var pCount = 0, pValue = 0, pType = {}, pNoInv = { count: 0, value: 0 }, pLate = 0;
+  for (var id in pOrders) {
+    var r = pOrders[id];
+    var t = tr[id] || {};
+    r.ready = t.ready || ''; r.ship = t.ship || ''; r.make = t.make || ''; r.delivery = t.delivery || '';
+    pCount++; pValue += r.value;
+    pType[r.type || 'غير محدد'] = (pType[r.type || 'غير محدد'] || 0) + 1;
+    if (r.type === 'طلب بدون فاتورة') { pNoInv.count++; pNoInv.value += r.value; }
+    if (r.delivery && r.delivery < today && r.ready !== 'تم التسليم' && r.status !== 'ملغي') pLate++;
+    pList.push(r);
+  }
+  pList.sort(function (a, b) { return a.day < b.day ? 1 : a.day > b.day ? -1 : 0; });
+  var pteam = { orders: pCount, value: Math.round(pValue * 100) / 100, byType: pType,
+                noInvoice: { count: pNoInv.count, value: Math.round(pNoInv.value * 100) / 100 },
+                late: pLate, list: pList.slice(0, 40) };
+  var pPrev = 0, pPrevIds = {};
+  for (var j2 = 0; j2 < pt.length; j2++) {
+    var o2 = pt[j2];
+    if (!o2.day || o2.day < per.prevFrom || o2.day > per.prevTo) continue;
+    pPrevIds[o2.id] = 1;
+  }
+  for (var id2 in pPrevIds) pPrev++;
+  pteam.prevOrders = pPrev;
+
+  /* targets */
+  var targets = loadTargets(Number(per.from.slice(0, 4)));
+  var tMonths = {};
+  var targetTotal = 0, targetMonths = [];
+  for (var mm = mStart(per.from); mm <= per.to; mm = addDays(mEnd(mm), 1)) {
+    var mk2 = mKey(mm);
+    var mFrom = mm > per.from ? mm : per.from;
+    var mTo = mEnd(mm) < per.to ? mEnd(mm) : per.to;
+    var frac = daysIn(mFrom, mTo) / daysIn(mm, mEnd(mm));
+    var mon = Number(mk2.slice(5, 7));
+    var tFull = targets.byMonth[mon] || 0;
+    var tPart = Math.round(tFull * frac * 100) / 100;
+    targetTotal += tPart;
+    targetMonths.push({ key: mk2, label: monthLabel(mk2), target: tPart, full: tFull });
+    tMonths[mon] = frac;
+  }
+  var staffTargets = [];
+  for (var sn in targets.byStaff) {
+    var st = targets.byStaff[sn];
+    var tt = 0;
+    for (var mon2 in tMonths) tt += (st.months[mon2] || 0) * tMonths[mon2];
+    if (!tt) continue;
+    var achieved = cur.staff[sn] ? cur.staff[sn].value : 0;
+    staffTargets.push({ name: sn, target: Math.round(tt * 100) / 100, achieved: Math.round(achieved * 100) / 100,
+                        attainment: tt ? Math.round(1000 * achieved / tt) / 10 : 0 });
+  }
+  staffTargets.sort(function (a, b) { return b.attainment - a.attainment; });
+
+  var target = { total: Math.round(targetTotal * 100) / 100, months: targetMonths,
+                 attainment: targetTotal ? Math.round(1000 * cur.value / targetTotal) / 10 : 0,
+                 remaining: Math.round((targetTotal - cur.value) * 100) / 100, staff: staffTargets };
+
+  /* uncollected + cash */
+  var unc = loadUncollected();
+  var uncCats = [];
+  for (var uc in unc.cats) uncCats.push({ name: uc, amount: Math.round(unc.cats[uc] * 100) / 100, share: share(unc.cats[uc], unc.total) });
+  uncCats.sort(function (a, b) { return b.amount - a.amount; });
+  var uncStaff = [];
+  for (var us in unc.staff) uncStaff.push({ name: us, amount: Math.round(unc.staff[us] * 100) / 100, share: share(unc.staff[us], unc.total) });
+  uncStaff.sort(function (a, b) { return b.amount - a.amount; });
+
+  var sup = loadObligations('ألتزامات الموردين', 'اجمالى المبلغ', 'نوع العملية', 'مستحقات');
+  var mon = loadObligations('ألتزامات الشهور', 'اجمالى المبلغ', 'نوع العملية', 'المتوقع سداده');
+  var bt = loadBankTax();
+  var cash = {
+    bank: bt.bank, bankUpdated: bt.updated, tax: bt.tax,
+    uncollected: Math.round(unc.total * 100) / 100,
+    suppliers: Math.round(sup.total * 100) / 100, suppliersPaid: Math.round(sup.paid * 100) / 100,
+    monthly: Math.round(mon.total * 100) / 100, monthlyPaid: Math.round(mon.paid * 100) / 100,
+    net: Math.round((bt.bank + unc.total - bt.tax - sup.total - mon.total) * 100) / 100,
+    supplierItems: sup.items.slice(0, 10),
+    monthlyItems: mon.items.slice(0, 10)
+  };
+
+  /* forecast: median of last 12 closed months, range = median +/- MAE of the same rule */
+  var forecast = null;
+  if (per.type !== 'daily' && per.type !== 'weekly') {
+    var hist = {};
+    for (var h1 = 0; h1 < inv.length; h1++) {
+      var hx = inv[h1];
+      if (!hx.day || hx.status === 'Return') continue;
+      var hk = mKey(hx.day);
+      hist[hk] = (hist[hk] || 0) + hx.total;
+    }
+    var keys = [];
+    for (var hk2 in hist) keys.push(hk2);
+    keys.sort();
+    var before = keys.filter(function (k3) { return k3 < mKey(per.from); });
+    if (before.length >= 6) {
+      var last = before.slice(-12).map(function (k4) { return hist[k4]; });
+      var med = median(last);
+      var errs = [];
+      for (var bi = 6; bi < before.length; bi++) {
+        var win = before.slice(Math.max(0, bi - 12), bi).map(function (k5) { return hist[k5]; });
+        if (win.length < 6) continue;
+        errs.push(Math.abs(hist[before[bi]] - median(win)));
+      }
+      var mae = errs.length ? errs.reduce(function (a, b) { return a + b; }, 0) / errs.length : 0;
+      var nextKey = addDays(mEnd(per.to), 1);
+      forecast = { month: monthLabel(mKey(nextKey)), value: Math.round(med), low: Math.round(Math.max(0, med - mae)),
+                   high: Math.round(med + mae), base: before.length, method: 'وسيط آخر ١٢ شهر إغلاق' };
+    }
+  }
+
+  var notes = [];
+  notes.push('الفواتير من تبويب «Data Import» (دفترة). القيمة لا تشمل المرتجعات؛ المرتجعات تظهر منفصلة.');
+  notes.push('«عروض الأسعار» و«المشتريات» و«الإشعارات الدائنة ورد المبالغ» في تقارير P.team تأتي من دفترة مباشرة ولا يوجد لها جدول في شيت الماستر — غير معروضة هنا.');
+  notes.push('بنود المنتجات وSKU غير موجودة في شيت الماستر — قسم المنتجات غير معروض.');
+  notes.push('الحضور والانصراف وتجديد العقود والإقامات وتقارير المهام وورشة الطباعة ثلاثية الأبعاد ليست في شيت الماستر — أقسامها غير معروضة.');
+  notes.push('تارجت الفترة محسوب من شيتات الهدف الثلاثة (اونلاين / عمولات / خارجيين) بنسبة أيام الفترة من الشهر.');
+  notes.push('المبالغ غير المحصلة والخزينة والالتزامات لقطة حالية من الشيت، وليست حركة خلال الفترة.');
+
+  var report = {
+    generatedAt: new Date().toISOString(),
+    period: per,
+    kpi: {
+      count: cur.count, value: Math.round(cur.value * 100) / 100, sub: Math.round(cur.sub * 100) / 100,
+      paid: Math.round(cur.paid * 100) / 100, unpaid: Math.round(cur.unpaid * 100) / 100,
+      avg: cur.count ? Math.round(cur.value / cur.count * 100) / 100 : 0,
+      clients: Object.keys(cur.clients).length,
+      collection: cur.value ? Math.round(1000 * cur.paid / cur.value) / 10 : 0,
+      returns: { count: cur.returns.count, value: Math.round(cur.returns.value * 100) / 100 },
+      prev: { count: prev.count, value: Math.round(prev.value * 100) / 100,
+              avg: prev.count ? Math.round(prev.value / prev.count * 100) / 100 : 0,
+              clients: Object.keys(prev.clients).length, label: per.prevLabel,
+              from: per.prevFrom, to: per.prevTo }
+    },
+    series: series,
+    status: cur.status,
+    staff: staff,
+    clients: clients,
+    concentration: { top1: top1, top3: top3 },
+    clientTypes: { curNew: newC, curOld: oldC, prevNew: pNew, prevOld: pOld },
+    changes: { clients: clientChanges, staff: staffChanges },
+    pteam: pteam,
+    target: target,
+    uncollected: { total: Math.round(unc.total * 100) / 100, updated: unc.updated, cats: uncCats, staff: uncStaff.slice(0, 8) },
+    cash: cash,
+    forecast: forecast,
+    tdebug: targets.debug,
+    notes: notes
+  };
+
+  cachePut(cacheKey, report);
+  return report;
+}
+
+function median(arr) {
+  if (!arr.length) return 0;
+  var a = arr.slice().sort(function (x, y) { return x - y; });
+  var mid = Math.floor(a.length / 2);
+  return a.length % 2 ? a[mid] : (a[mid - 1] + a[mid]) / 2;
+}
